@@ -48,7 +48,9 @@ size_t MitsubishiCN105::buildSetPacket(
     const HvacState& current,
     const HvacCommand& cmd,
     uint8_t* out,
-    size_t max_len
+    size_t max_len,
+    HvacMode fallback_mode,
+    bool half_degree_mode
 ) {
     constexpr size_t kLen = kHeaderSize + kMaxPayloadSize + 1;
     if (max_len < kLen) return 0;
@@ -65,7 +67,7 @@ size_t MitsubishiCN105::buildSetPacket(
 
     uint8_t mask = 0x00;
     bool target_power = current.power;
-    HvacMode target_mode = current.mode;
+    HvacMode active_mode = (current.mode != HvacMode::Off) ? current.mode : fallback_mode;
     float target_temp = current.target_temp_c;
     HvacFan target_fan = current.fan;
     HvacVane target_vane = current.vane;
@@ -77,16 +79,17 @@ size_t MitsubishiCN105::buildSetPacket(
         } else {
             mask |= 0x01 | 0x02;
             target_power = true;
-            target_mode = cmd.mode;
+            active_mode = cmd.mode;
         }
     }
     if (cmd.has_power) {
         mask |= 0x01;
         target_power = cmd.power;
     }
+    float min_t = (active_mode == HvacMode::Heat) ? 10.0f : 16.0f;
     if (cmd.has_target_temp) {
         mask |= 0x04;
-        target_temp = std::clamp(cmd.target_temp_c, 16.0f, 31.0f);
+        target_temp = std::clamp(cmd.target_temp_c, min_t, 31.0f);
     }
     if (cmd.has_fan) {
         mask |= 0x08;
@@ -99,12 +102,15 @@ size_t MitsubishiCN105::buildSetPacket(
 
     p[1] = mask;
     p[3] = target_power ? 0x01 : 0x00;
-    p[4] = encodeMode(target_mode);
-    int rounded_temp = static_cast<int>(std::lround(std::clamp(target_temp, 16.0f, 31.0f)));
-    p[5] = static_cast<uint8_t>(31 - rounded_temp);
+    p[4] = encodeMode(active_mode);
+    if (half_degree_mode) {
+        p[14] = static_cast<uint8_t>(0x80 + static_cast<int>(std::lround(std::clamp(target_temp, min_t, 31.0f) * 2.0f)));
+    } else {
+        int rounded_temp = static_cast<int>(std::lround(std::clamp(target_temp, 16.0f, 31.0f)));
+        p[5] = static_cast<uint8_t>(31 - rounded_temp);
+    }
     p[6] = encodeFan(target_fan);
     p[7] = encodeVane(target_vane);
-    p[14] = static_cast<uint8_t>(0x80 + static_cast<int>(std::lround(target_temp * 2.0f)));
 
     out[kLen - 1] = computeChecksum(out, kLen - 1);
     return kLen;
@@ -112,8 +118,32 @@ size_t MitsubishiCN105::buildSetPacket(
 
 bool MitsubishiCN105::applyCommand(const HvacCommand& cmd) {
     uint8_t pkt[kMaxPacketSize];
-    size_t len = buildSetPacket(state_, cmd, pkt, sizeof(pkt));
+    bool use_half_deg = half_degree_mode_ || (cmd.has_target_temp && std::fabs(cmd.target_temp_c - std::round(cmd.target_temp_c)) > 0.1f);
+    size_t len = buildSetPacket(state_, cmd, pkt, sizeof(pkt), last_active_mode_, use_half_deg);
     if (len == 0) return false;
+
+    // Optimistic state update so back-to-back single-field commands and immediate UI refreshes stay consistent
+    if (cmd.has_mode) {
+        if (cmd.mode == HvacMode::Off) {
+            state_.power = false;
+            state_.mode = HvacMode::Off;
+        } else {
+            state_.power = true;
+            state_.mode = cmd.mode;
+            last_active_mode_ = cmd.mode;
+        }
+    }
+    if (cmd.has_power) {
+        state_.power = cmd.power;
+        state_.mode = cmd.power ? last_active_mode_ : HvacMode::Off;
+    }
+    if (cmd.has_target_temp) {
+        float min_t = (last_active_mode_ == HvacMode::Heat) ? 10.0f : 16.0f;
+        state_.target_temp_c = std::clamp(cmd.target_temp_c, min_t, 31.0f);
+    }
+    if (cmd.has_fan) state_.fan = cmd.fan;
+    if (cmd.has_vane) state_.vane = cmd.vane;
+
     if (write_fn_) write_fn_(pkt, len);
     return true;
 }
@@ -137,6 +167,9 @@ void MitsubishiCN105::requestRoomTemp() {
 }
 
 void MitsubishiCN105::poll(uint32_t step) {
+    if (state_.connected && ++missed_polls_ > kMaxMissedPolls) {
+        state_.connected = false;
+    }
     if (!state_.connected) {
         sendConnect();
         return;
@@ -159,12 +192,13 @@ bool MitsubishiCN105::feedByte(uint8_t byte) {
     rx_buf_[rx_pos_++] = byte;
 
     if (rx_pos_ == kHeaderSize) {
-        uint8_t payload_len = rx_buf_[4];
-        if (payload_len > kMaxPayloadSize) {
-            rx_pos_ = 0;
+        if (rx_buf_[2] != 0x01 || rx_buf_[3] != 0x30 || rx_buf_[4] > kMaxPayloadSize) {
+            rx_pos_ = (byte == kStartByte) ? 1 : 0;
+            if (rx_pos_ == 1) rx_buf_[0] = kStartByte;
+            rx_expected_ = 0;
             return false;
         }
-        rx_expected_ = kHeaderSize + payload_len + 1;
+        rx_expected_ = kHeaderSize + rx_buf_[4] + 1;
         return false;
     }
 
@@ -187,6 +221,7 @@ bool MitsubishiCN105::processPacket(const uint8_t* pkt, size_t len) {
     uint8_t expected_cs = computeChecksum(pkt, len - 1);
     if (pkt[len - 1] != expected_cs) return false;
 
+    missed_polls_ = 0;
     uint8_t type = pkt[1];
     const uint8_t* p = pkt + kHeaderSize;
     uint8_t payload_len = pkt[4];
@@ -200,10 +235,14 @@ bool MitsubishiCN105::processPacket(const uint8_t* pkt, size_t len) {
         state_.connected = true;
         if (p[0] == 0x02) {
             state_.power = (p[3] != 0x00);
-            state_.mode = state_.power ? decodeMode(p[4]) : HvacMode::Off;
+            HvacMode decoded = decodeMode(p[4]);
+            last_active_mode_ = decoded;
+            state_.mode = state_.power ? decoded : HvacMode::Off;
             if (p[11] != 0x00) {
-                state_.target_temp_c = static_cast<float>(p[11] - 128) / 2.0f;
+                half_degree_mode_ = true;
+                state_.target_temp_c = static_cast<float>(static_cast<int>(p[11]) - 128) / 2.0f;
             } else {
+                half_degree_mode_ = false;
                 state_.target_temp_c = static_cast<float>(31 - p[5]);
             }
             state_.fan = decodeFan(p[6]);
@@ -212,7 +251,7 @@ bool MitsubishiCN105::processPacket(const uint8_t* pkt, size_t len) {
         }
         if (p[0] == 0x03) {
             if (p[6] != 0x00) {
-                state_.room_temp_c = static_cast<float>(p[6] - 128) / 2.0f;
+                state_.room_temp_c = static_cast<float>(static_cast<int>(p[6]) - 128) / 2.0f;
             } else {
                 state_.room_temp_c = static_cast<float>(10 + p[3]);
             }
@@ -220,7 +259,11 @@ bool MitsubishiCN105::processPacket(const uint8_t* pkt, size_t len) {
         }
     }
 
-    return type == kTypeSetAck;
+    if (type == kTypeSetAck) {
+        state_.connected = true;
+        return true;
+    }
+    return false;
 }
 
 uint8_t MitsubishiCN105::encodeMode(HvacMode mode) {
@@ -236,6 +279,10 @@ uint8_t MitsubishiCN105::encodeMode(HvacMode mode) {
 }
 
 HvacMode MitsubishiCN105::decodeMode(uint8_t raw) {
+    // Indoor units equipped with the i-See 3D sensor add 0x08 to the mode byte
+    if (raw > 0x08) {
+        raw = static_cast<uint8_t>(raw - 0x08);
+    }
     switch (raw) {
         case 0x01: return HvacMode::Heat;
         case 0x02: return HvacMode::Dry;

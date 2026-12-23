@@ -6,5 +6,6 @@ services:
       - "8080:8080"
     environment:
       SPIRAT_ADDR: ":8080"
-      # Set comma-separated id:token pairs in production, e.g.:
-      # SPIRAT_DEVICE_TOKENS: "spirat-a1b2:super-secret-token"
+      # Production: set strong secrets below (required unless SPIRAT_ALLOW_INSECURE_DEV=true)
+      SPIRAT_API_TOKEN: "${SPIRAT_API_TOKEN:-change-me-admin-token}"
+      SPIRAT_DEVICE_TOKENS: "${SPIRAT_DEVICE_TOKENS:-spirat-demo:change-me-device-token}"

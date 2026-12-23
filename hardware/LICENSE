@@ -1,0 +1,16 @@
+CERN Open Hardware Licence Version 2 - Strongly Reciprocal (CERN-OHL-S-2.0)
+
+SPDX-License-Identifier: CERN-OHL-S-2.0
+
+Copyright 2026 Rinascimento Digitale
+
+All hardware designs, schematics, PCB specifications, BOMs, and mechanical
+enclosure files in this directory (`hardware/`) are licensed under the
+CERN Open Hardware Licence Version 2 - Strongly Reciprocal (CERN-OHL-S v2).
+
+You may copy, modify, and distribute this hardware design and manufacture
+products based on it, provided that any distributed modifications or derived
+hardware designs are released under the same CERN-OHL-S-2.0 licence with
+complete design sources.
+
+Full official license text: https://ohwr.org/cern_ohl_s_v2.txt

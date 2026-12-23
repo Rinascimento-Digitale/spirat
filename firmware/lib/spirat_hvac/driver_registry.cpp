@@ -27,6 +27,9 @@ public:
     const HvacState& state() const override { return state_; }
 
     bool applyCommand(const HvacCommand& cmd) override {
+        if (!cmd.has_power && !cmd.has_mode && !cmd.has_target_temp && !cmd.has_fan && !cmd.has_vane) {
+            return false;
+        }
         if (cmd.has_mode) {
             if (cmd.mode == HvacMode::Off) {
                 state_.power = false;
@@ -34,14 +37,15 @@ public:
             } else {
                 state_.power = true;
                 state_.mode = cmd.mode;
+                last_active_mode_ = cmd.mode;
             }
         }
         if (cmd.has_power) {
             state_.power = cmd.power;
-            if (!state_.power) state_.mode = HvacMode::Off;
+            state_.mode = cmd.power ? last_active_mode_ : HvacMode::Off;
         }
         if (cmd.has_target_temp) {
-            state_.target_temp_c = std::clamp(cmd.target_temp_c, 16.0f, 31.0f);
+            state_.target_temp_c = std::clamp(cmd.target_temp_c, 10.0f, 31.0f);
         }
         if (cmd.has_fan) state_.fan = cmd.fan;
         if (cmd.has_vane) state_.vane = cmd.vane;
@@ -53,6 +57,7 @@ public:
 
 private:
     HvacState state_{};
+    HvacMode last_active_mode_ = HvacMode::Cool;
 };
 
 constexpr const char* kDrivers[] = {

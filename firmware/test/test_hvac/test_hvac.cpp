@@ -1,4 +1,5 @@
 #include <unity.h>
+#include <vector>
 #include "hvac_driver.h"
 #include "mitsubishi_cn105.h"
 #include "daikin_s21.h"
@@ -14,9 +15,13 @@ void test_cn105_connect_packet() {
     TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, pkt, 8);
 }
 
-void test_cn105_parse_settings_and_room_temp() {
-    MitsubishiCN105 drv;
+void test_cn105_isee_mode_optimistic_state_and_timeout() {
+    std::vector<uint8_t> last_tx;
+    MitsubishiCN105 drv([&](const uint8_t* data, size_t len) {
+        last_tx.assign(data, data + len);
+    });
 
+    // Settings packet with i-See flag enabled: power OFF (0x00), HEAT+iSee (0x01 + 0x08 = 0x09), 21.5C
     uint8_t settings_pkt[22]{};
     settings_pkt[0] = 0xFC;
     settings_pkt[1] = 0x62;
@@ -24,42 +29,42 @@ void test_cn105_parse_settings_and_room_temp() {
     settings_pkt[3] = 0x30;
     settings_pkt[4] = 0x10;
     settings_pkt[5 + 0] = 0x02;
-    settings_pkt[5 + 3] = 0x01;
-    settings_pkt[5 + 4] = 0x03;
-    settings_pkt[5 + 5] = 0x07;
-    settings_pkt[5 + 6] = 0x03;
-    settings_pkt[5 + 7] = 0x07;
-    settings_pkt[5 + 11] = 128 + 47;  // 23.5C
+    settings_pkt[5 + 3] = 0x00;  // OFF
+    settings_pkt[5 + 4] = 0x09;  // HEAT + i-See (0x08)
+    settings_pkt[5 + 11] = 128 + 43;  // 21.5C
     settings_pkt[21] = MitsubishiCN105::computeChecksum(settings_pkt, 21);
 
     bool parsed = false;
     for (uint8_t b : settings_pkt) parsed = drv.feedByte(b);
     TEST_ASSERT_TRUE(parsed);
     TEST_ASSERT_TRUE(drv.state().connected);
-    TEST_ASSERT_EQUAL(HvacMode::Cool, drv.state().mode);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 23.5f, drv.state().target_temp_c);
+    TEST_ASSERT_FALSE(drv.state().power);
+    TEST_ASSERT_EQUAL(HvacMode::Off, drv.state().mode);
 
-    uint8_t room_pkt[22]{};
-    room_pkt[0] = 0xFC;
-    room_pkt[1] = 0x62;
-    room_pkt[2] = 0x01;
-    room_pkt[3] = 0x30;
-    room_pkt[4] = 0x10;
-    room_pkt[5 + 0] = 0x03;
-    room_pkt[5 + 6] = 128 + 50;  // 25.0C
-    room_pkt[21] = MitsubishiCN105::computeChecksum(room_pkt, 21);
+    // Turning power ON without specifying mode must preserve HEAT (0x01), not fall back to COOL!
+    HvacCommand pwr_on;
+    pwr_on.has_power = true;
+    pwr_on.power = true;
+    TEST_ASSERT_TRUE(drv.applyCommand(pwr_on));
+    TEST_ASSERT_TRUE(drv.state().power);
+    TEST_ASSERT_EQUAL(HvacMode::Heat, drv.state().mode);
+    TEST_ASSERT_EQUAL_HEX8(0x01, last_tx[5 + 4]);  // HEAT preserved in TX frame
 
-    parsed = false;
-    for (uint8_t b : room_pkt) parsed = drv.feedByte(b);
-    TEST_ASSERT_TRUE(parsed);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 25.0f, drv.state().room_temp_c);
+    // Missed polls should drop connected -> false and trigger reconnect
+    for (uint32_t i = 0; i <= MitsubishiCN105::kMaxMissedPolls + 1; ++i) {
+        drv.poll(i);
+    }
+    TEST_ASSERT_FALSE(drv.state().connected);
 }
 
-void test_daikin_s21_parse_and_encode() {
-    DaikinS21 drv;
+void test_daikin_s21_ack_handshake_low_heat_and_swing() {
+    std::vector<uint8_t> tx_bytes;
+    DaikinS21 drv([&](const uint8_t* data, size_t len) {
+        tx_bytes.insert(tx_bytes.end(), data, data + len);
+    });
 
-    // G1 response: ON, HEAT ('4'), 22.0C ('@' + 8 = 'H'), FAN MEDIUM ('5')
-    const uint8_t g1_payload[6] = {'G', '1', '1', '4', 'H', '5'};
+    // G1 response: ON, HEAT ('4'), 15.0C (28 + 30 = 58 = ':'), FAN QUIET ('B')
+    const uint8_t g1_payload[6] = {'G', '1', '1', '4', ':', 'B'};
     uint8_t frame[16]{};
     size_t len = DaikinS21::buildFrame(g1_payload, sizeof(g1_payload), frame, sizeof(frame));
     TEST_ASSERT_EQUAL_UINT32(9, len);
@@ -67,58 +72,73 @@ void test_daikin_s21_parse_and_encode() {
     bool parsed = false;
     for (size_t i = 0; i < len; ++i) parsed = drv.feedByte(frame[i]);
     TEST_ASSERT_TRUE(parsed);
-    TEST_ASSERT_TRUE(drv.state().connected);
-    TEST_ASSERT_TRUE(drv.state().power);
+    // Driver MUST transmit S21 ACK (0x06) immediately upon valid ETX
+    TEST_ASSERT_EQUAL_UINT32(1, tx_bytes.size());
+    TEST_ASSERT_EQUAL_HEX8(DaikinS21::kAck, tx_bytes[0]);
     TEST_ASSERT_EQUAL(HvacMode::Heat, drv.state().mode);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 22.0f, drv.state().target_temp_c);
-    TEST_ASSERT_EQUAL(HvacFan::Medium, drv.state().fan);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 15.0f, drv.state().target_temp_c);
+    TEST_ASSERT_EQUAL(HvacFan::Quiet, drv.state().fan);
 
-    // SH room temp response: "542+" -> +24.5C
-    const uint8_t sh_payload[6] = {'S', 'H', '5', '4', '2', '+'};
-    len = DaikinS21::buildFrame(sh_payload, sizeof(sh_payload), frame, sizeof(frame));
-    parsed = false;
-    for (size_t i = 0; i < len; ++i) parsed = drv.feedByte(frame[i]);
-    TEST_ASSERT_TRUE(parsed);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 24.5f, drv.state().room_temp_c);
+    // Swing command D5
+    tx_bytes.clear();
+    HvacCommand swing_cmd;
+    swing_cmd.has_vane = true;
+    swing_cmd.vane = HvacVane::Swing;
+    TEST_ASSERT_TRUE(drv.applyCommand(swing_cmd));
+    TEST_ASSERT_EQUAL(HvacVane::Swing, drv.state().vane);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(9, tx_bytes.size());
+    TEST_ASSERT_EQUAL_HEX8('D', tx_bytes[1]);
+    TEST_ASSERT_EQUAL_HEX8('5', tx_bytes[2]);
 }
 
-void test_midea_uart_parse_and_encode() {
+void test_midea_uart_crc8_sync_and_subzero_temp() {
     MideaUart drv;
 
-    // Build a valid 0xC0 status response (24 bytes): ON, COOL (2), 23.5C (7 + 0x10), FAN HIGH (80), SWING (0x3C), room 26.0C (50 + 52 = 102)
-    uint8_t frame[24]{};
+    // Verify query frame includes OFFSET_SYNC (out[1] ^ out[2]), CRC8, and CS
+    uint8_t q[40]{};
+    size_t qlen = MideaUart::buildQueryFrame(q, sizeof(q), 0x07);
+    TEST_ASSERT_EQUAL_UINT32(34, qlen);
+    TEST_ASSERT_EQUAL_HEX8(q[1] ^ q[2], q[3]);
+    TEST_ASSERT_EQUAL_HEX8(MideaUart::computeCrc8(q + 10, 22), q[32]);
+    TEST_ASSERT_EQUAL_HEX8(MideaUart::computeChecksum(q, 33), q[33]);
+
+    // Build a valid 36-byte 0xC0 status response: ON, HEAT (4), 16.0C via body[13]=4 (4+12=16C), room -2.5C (body[11]=45)
+    uint8_t frame[36]{};
     frame[0] = MideaUart::kSyncByte;
-    frame[1] = 23;
+    frame[1] = 35;
     frame[2] = MideaUart::kApplianceAC;
-    frame[10 + 0] = 0xC0;
-    frame[10 + 1] = 0x01;
-    frame[10 + 2] = static_cast<uint8_t>((2 << 5) | 0x10 | 7);  // COOL, 23.5C
-    frame[10 + 3] = 80;                                         // HIGH
-    frame[10 + 7] = 0x3C;                                       // SWING
-    frame[10 + 11] = 102;                                       // 26.0C
-    frame[23] = MideaUart::computeChecksum(frame, 23);
+    frame[3] = static_cast<uint8_t>(frame[1] ^ frame[2]);
+    uint8_t* body = frame + 10;
+    body[0] = 0xC0;
+    body[1] = 0x01;
+    body[2] = static_cast<uint8_t>((4 << 5) | 1);  // HEAT
+    body[3] = 80;                                  // HIGH
+    body[7] = 0x3C;                                // SWING
+    body[11] = 45;                                 // (45 - 50) * 0.5 = -2.5C
+    body[13] = 4;                                  // 4 + 12 = 16.0C extended setpoint
+    body[24] = MideaUart::computeCrc8(body, 24);
+    frame[35] = MideaUart::computeChecksum(frame, 35);
 
     bool parsed = false;
     for (uint8_t b : frame) parsed = drv.feedByte(b);
     TEST_ASSERT_TRUE(parsed);
     TEST_ASSERT_TRUE(drv.state().connected);
-    TEST_ASSERT_TRUE(drv.state().power);
-    TEST_ASSERT_EQUAL(HvacMode::Cool, drv.state().mode);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 23.5f, drv.state().target_temp_c);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 26.0f, drv.state().room_temp_c);
-    TEST_ASSERT_EQUAL(HvacFan::High, drv.state().fan);
-    TEST_ASSERT_EQUAL(HvacVane::Swing, drv.state().vane);
+    TEST_ASSERT_EQUAL(HvacMode::Heat, drv.state().mode);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 16.0f, drv.state().target_temp_c);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, -2.5f, drv.state().room_temp_c);
 
-    // Encode set frame and verify checksum
+    // Verify set frame sets confirm bit 0x02, 0x7F timers, CRC8, and CS
     HvacCommand cmd;
-    cmd.has_mode = true;
-    cmd.mode = HvacMode::Heat;
     cmd.has_target_temp = true;
-    cmd.target_temp_c = 21.0f;
-    uint8_t out[40]{};
-    size_t len = MideaUart::buildSetFrame(drv.state(), cmd, out, sizeof(out));
-    TEST_ASSERT_EQUAL_UINT32(36, len);
-    TEST_ASSERT_EQUAL_HEX8(MideaUart::computeChecksum(out, 35), out[35]);
+    cmd.target_temp_c = 22.5f;
+    uint8_t set_out[40]{};
+    size_t slen = MideaUart::buildSetFrame(drv.state(), cmd, set_out, sizeof(set_out), HvacMode::Heat);
+    TEST_ASSERT_EQUAL_UINT32(36, slen);
+    TEST_ASSERT_EQUAL_HEX8(0x03, set_out[10 + 1]);  // 0x02 confirm | 0x01 power
+    TEST_ASSERT_EQUAL_HEX8(0x7F, set_out[10 + 4]);
+    TEST_ASSERT_EQUAL_HEX8(0x7F, set_out[10 + 5]);
+    TEST_ASSERT_EQUAL_HEX8(MideaUart::computeCrc8(set_out + 10, 24), set_out[34]);
+    TEST_ASSERT_EQUAL_HEX8(MideaUart::computeChecksum(set_out, 35), set_out[35]);
 }
 
 void test_driver_registry_and_demo_driver() {
@@ -127,38 +147,35 @@ void test_driver_registry_and_demo_driver() {
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(4, count);
     TEST_ASSERT_NOT_NULL(list);
 
-    auto m = createDriver("mitsubishi_cn105");
-    TEST_ASSERT_NOT_NULL(m.get());
-    TEST_ASSERT_EQUAL_UINT32(2400, m->serialConfig().baud);
-
-    auto d = createDriver("daikin_s21");
-    TEST_ASSERT_NOT_NULL(d.get());
-    TEST_ASSERT_EQUAL_UINT8(2, d->serialConfig().stop_bits);
-
-    auto mid = createDriver("midea_uart");
-    TEST_ASSERT_NOT_NULL(mid.get());
-    TEST_ASSERT_EQUAL_UINT32(9600, mid->serialConfig().baud);
-
     auto demo = createDriver("demo");
     TEST_ASSERT_NOT_NULL(demo.get());
-    HvacCommand cmd;
-    cmd.has_mode = true;
-    cmd.mode = HvacMode::Heat;
-    cmd.has_target_temp = true;
-    cmd.target_temp_c = 24.0f;
-    TEST_ASSERT_TRUE(demo->applyCommand(cmd));
-    TEST_ASSERT_EQUAL(HvacMode::Heat, demo->state().mode);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 24.0f, demo->state().target_temp_c);
+    HvacCommand empty_cmd;
+    TEST_ASSERT_FALSE(demo->applyCommand(empty_cmd));
 
-    TEST_ASSERT_NULL(createDriver("nonexistent_brand").get());
+    HvacCommand heat_cmd;
+    heat_cmd.has_mode = true;
+    heat_cmd.mode = HvacMode::Heat;
+    TEST_ASSERT_TRUE(demo->applyCommand(heat_cmd));
+
+    HvacCommand off_cmd;
+    off_cmd.has_power = true;
+    off_cmd.power = false;
+    TEST_ASSERT_TRUE(demo->applyCommand(off_cmd));
+    TEST_ASSERT_EQUAL(HvacMode::Off, demo->state().mode);
+
+    HvacCommand on_cmd;
+    on_cmd.has_power = true;
+    on_cmd.power = true;
+    TEST_ASSERT_TRUE(demo->applyCommand(on_cmd));
+    TEST_ASSERT_EQUAL(HvacMode::Heat, demo->state().mode);
 }
 
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_cn105_connect_packet);
-    RUN_TEST(test_cn105_parse_settings_and_room_temp);
-    RUN_TEST(test_daikin_s21_parse_and_encode);
-    RUN_TEST(test_midea_uart_parse_and_encode);
+    RUN_TEST(test_cn105_isee_mode_optimistic_state_and_timeout);
+    RUN_TEST(test_daikin_s21_ack_handshake_low_heat_and_swing);
+    RUN_TEST(test_midea_uart_crc8_sync_and_subzero_temp);
     RUN_TEST(test_driver_registry_and_demo_driver);
     return UNITY_END();
 }

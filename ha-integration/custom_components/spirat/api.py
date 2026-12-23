@@ -5,6 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+try:
+    from aiohttp import ClientTimeout
+
+    _DEFAULT_TIMEOUT: Any = ClientTimeout(total=5)
+except ImportError:  # pragma: no cover - standalone test env without aiohttp
+    _DEFAULT_TIMEOUT = 5
+
 
 @dataclass(slots=True)
 class SpiratState:
@@ -43,12 +50,16 @@ class SpiratClient:
         self._session = session
 
     async def get_info(self) -> dict[str, Any]:
-        async with self._session.get(f"{self._base_url}/api/v1/info", timeout=5) as resp:
+        async with self._session.get(
+            f"{self._base_url}/api/v1/info", timeout=_DEFAULT_TIMEOUT
+        ) as resp:
             resp.raise_for_status()
             return await resp.json()
 
     async def get_state(self) -> SpiratState:
-        async with self._session.get(f"{self._base_url}/api/v1/state", timeout=5) as resp:
+        async with self._session.get(
+            f"{self._base_url}/api/v1/state", timeout=_DEFAULT_TIMEOUT
+        ) as resp:
             resp.raise_for_status()
             return SpiratState.from_dict(await resp.json())
 
@@ -56,6 +67,7 @@ class SpiratClient:
         async with self._session.post(
             f"{self._base_url}/api/v1/command",
             json=payload,
-            timeout=5,
+            headers={"Content-Type": "application/json"},
+            timeout=_DEFAULT_TIMEOUT,
         ) as resp:
             resp.raise_for_status()

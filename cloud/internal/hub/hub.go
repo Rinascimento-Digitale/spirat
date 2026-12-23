@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -13,6 +14,8 @@ var (
 	ErrDeviceOffline  = errors.New("device offline")
 	ErrUnauthorized   = errors.New("unauthorized device token")
 )
+
+const MaxTrackedDevices = 4096
 
 type DeviceState struct {
 	DeviceID    string    `json:"device_id"`
@@ -42,30 +45,46 @@ type deviceEntry struct {
 }
 
 type Hub struct {
-	mu     sync.RWMutex
-	tokens map[string]string // device_id -> token; empty map means open dev mode
-	devs   map[string]*deviceEntry
+	mu               sync.RWMutex
+	tokens           map[string]string
+	allowInsecureDev bool
+	devs             map[string]*deviceEntry
 }
 
-func New(allowedTokens map[string]string) *Hub {
+func New(allowedTokens map[string]string, allowInsecureDev ...bool) *Hub {
 	t := make(map[string]string, len(allowedTokens))
 	for k, v := range allowedTokens {
 		t[k] = v
 	}
-	return &Hub{
-		tokens: t,
-		devs:   make(map[string]*deviceEntry),
+	insecure := false
+	if len(allowInsecureDev) > 0 {
+		insecure = allowInsecureDev[0]
 	}
+	return &Hub{
+		tokens:           t,
+		allowInsecureDev: insecure,
+		devs:             make(map[string]*deviceEntry),
+	}
+}
+
+func constantTimeEquals(a, b string) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 func (h *Hub) Authorize(deviceID, token string) error {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if len(h.tokens) == 0 {
-		return nil
+		if h.allowInsecureDev {
+			return nil
+		}
+		return ErrUnauthorized
 	}
 	expected, ok := h.tokens[deviceID]
-	if !ok || expected != token {
+	if !ok || !constantTimeEquals(expected, token) {
 		return ErrUnauthorized
 	}
 	return nil
@@ -78,9 +97,11 @@ func (h *Hub) Connect(deviceID, token string) (<-chan []byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	ch := make(chan []byte, 16)
 	entry, ok := h.devs[deviceID]
 	if !ok {
+		if len(h.devs) >= MaxTrackedDevices {
+			return nil, errors.New("device registry full")
+		}
 		entry = &deviceEntry{
 			state: DeviceState{
 				DeviceID: deviceID,
@@ -93,6 +114,7 @@ func (h *Hub) Connect(deviceID, token string) (<-chan []byte, error) {
 	} else if entry.sendCh != nil {
 		close(entry.sendCh)
 	}
+	ch := make(chan []byte, 16)
 	entry.sendCh = ch
 	entry.state.Online = true
 	entry.state.LastSeen = time.Now().UTC()
@@ -112,18 +134,19 @@ func (h *Hub) Disconnect(deviceID string, ch <-chan []byte) {
 	entry.state.LastSeen = time.Now().UTC()
 }
 
-func (h *Hub) UpdateState(deviceID string, st DeviceState) {
+// UpdateState updates state only if ch matches the currently active connection (prevents stale socket clobber).
+func (h *Hub) UpdateState(deviceID string, ch <-chan []byte, st DeviceState) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	entry, ok := h.devs[deviceID]
-	if !ok {
-		entry = &deviceEntry{}
-		h.devs[deviceID] = entry
+	if !ok || (ch != nil && entry.sendCh != ch) {
+		return false
 	}
 	st.DeviceID = deviceID
 	st.Online = entry.sendCh != nil
 	st.LastSeen = time.Now().UTC()
 	entry.state = st
+	return true
 }
 
 func (h *Hub) ListDevices() []DeviceState {
@@ -145,22 +168,19 @@ func (h *Hub) SendCommand(deviceID string, cmd Command) error {
 		return err
 	}
 	h.mu.RLock()
+	defer h.mu.RUnlock()
+
 	entry, ok := h.devs[deviceID]
 	if !ok {
-		h.mu.RUnlock()
 		return ErrDeviceNotFound
 	}
-	ch := entry.sendCh
-	if ch == nil {
-		h.mu.RUnlock()
+	if entry.sendCh == nil {
 		return ErrDeviceOffline
 	}
 	select {
-	case ch <- payload:
-		h.mu.RUnlock()
+	case entry.sendCh <- payload:
 		return nil
 	default:
-		h.mu.RUnlock()
 		return errors.New("device command queue full")
 	}
 }

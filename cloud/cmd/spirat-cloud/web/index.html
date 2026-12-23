@@ -8,7 +8,7 @@
     :root { --bg:#0f1419; --card:#19212a; --ink:#e8eef4; --muted:#8fa1b3; --acc:#4db6ac; --off:#334150; }
     * { box-sizing:border-box; font-family:system-ui,-apple-system,sans-serif; }
     body { margin:0; background:var(--bg); color:var(--ink); padding:20px; max-width:680px; margin-inline:auto; }
-    header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:20px; }
+    header { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; gap:12px; }
     h1 { margin:0; font-size:1.5rem; letter-spacing:0.04em; }
     .sub { color:var(--muted); font-size:0.85rem; }
     .card { background:var(--card); border-radius:16px; padding:18px; margin-bottom:16px; }
@@ -20,52 +20,121 @@
     .btn.active { background:var(--acc); color:#08201e; }
     .modes { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
     .empty { color:var(--muted); text-align:center; padding:40px 16px; background:var(--card); border-radius:16px; }
+    input.tok { background:var(--card); color:var(--ink); border:1px solid var(--off); border-radius:10px; padding:8px 10px; width:180px; }
   </style>
 </head>
 <body>
   <header>
-    <h1>SPIRAT</h1>
-    <span class="sub">Open Climate Cloud</span>
+    <div>
+      <h1>SPIRAT</h1>
+      <div class="sub">Open Climate Cloud</div>
+    </div>
+    <input id="token" class="tok" type="password" placeholder="API Token" />
   </header>
   <main id="app"><div class="empty">Waiting for Spirat devices...</div></main>
   <script>
     const modes = ["off", "cool", "heat", "dry", "fan_only", "auto"];
+    const tokInput = document.getElementById("token");
+    tokInput.value = sessionStorage.getItem("spirat_token") || "";
+    tokInput.addEventListener("change", () => {
+      sessionStorage.setItem("spirat_token", tokInput.value.trim());
+      refresh();
+    });
+
+    function authHeaders(extra = {}) {
+      const h = {...extra};
+      const t = tokInput.value.trim();
+      if (t) h["Authorization"] = "Bearer " + t;
+      return h;
+    }
+
     async function sendCmd(id, body) {
       await fetch(`/api/v1/devices/${encodeURIComponent(id)}/command`, {
         method: "POST",
-        headers: {"Content-Type": "application/json"},
+        headers: authHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify(body)
       });
-      setTimeout(refresh, 300);
+      setTimeout(refresh, 250);
     }
-    async function refresh() {
-      const res = await fetch("/api/v1/devices");
-      const list = await res.json();
+
+    function renderEmpty(text) {
       const root = document.getElementById("app");
-      if (!list.length) {
-        root.innerHTML = `<div class="empty">No Spirat boards connected yet.<br/><br/>Point your board to <code>/ws/device?id=...</code></div>`;
+      root.replaceChildren();
+      const box = document.createElement("div");
+      box.className = "empty";
+      box.textContent = text;
+      root.appendChild(box);
+    }
+
+    async function refresh() {
+      const res = await fetch("/api/v1/devices", {headers: authHeaders()});
+      if (res.status === 401) {
+        renderEmpty("Enter your SPIRAT_API_TOKEN in the top-right box to view and control devices.");
         return;
       }
-      root.innerHTML = list.map(d => `
-        <section class="card">
-          <div class="row">
-            <strong>${d.device_id}</strong>
-            <span class="badge ${d.online ? "on" : ""}">${d.online ? "online" : "offline"} · ${d.driver || "hvac"}</span>
-          </div>
-          <div class="row">
-            <div class="temp">${Number(d.target_temp_c || 22).toFixed(1)}°C</div>
-            <div class="sub">Room: ${Number(d.room_temp_c || 0).toFixed(1)}°C</div>
-          </div>
-          <div class="row">
-            <button class="btn" onclick='sendCmd(${JSON.stringify(d.device_id)}, {target_temp_c:${Math.max(16, (d.target_temp_c || 22) - 0.5)}})'>- 0.5°</button>
-            <button class="btn" onclick='sendCmd(${JSON.stringify(d.device_id)}, {target_temp_c:${Math.min(31, (d.target_temp_c || 22) + 0.5)}})'>+ 0.5°</button>
-          </div>
-          <div class="modes">
-            ${modes.map(m => `<button class="btn ${d.mode === m ? "active" : ""}" onclick='sendCmd(${JSON.stringify(d.device_id)}, {mode:${JSON.stringify(m)}})'>${m}</button>`).join("")}
-          </div>
-        </section>
-      `).join("");
+      if (!res.ok) {
+        renderEmpty("Unable to load devices.");
+        return;
+      }
+      const list = await res.json();
+      if (!list.length) {
+        renderEmpty("No Spirat boards connected yet.");
+        return;
+      }
+      const root = document.getElementById("app");
+      root.replaceChildren();
+
+      for (const d of list) {
+        const card = document.createElement("section");
+        card.className = "card";
+
+        const topRow = document.createElement("div");
+        topRow.className = "row";
+        const title = document.createElement("strong");
+        title.textContent = String(d.device_id || "");
+        const badge = document.createElement("span");
+        badge.className = "badge" + (d.online ? " on" : "");
+        badge.textContent = `${d.online ? "online" : "offline"} · ${d.driver || "hvac"}`;
+        topRow.append(title, badge);
+
+        const tempRow = document.createElement("div");
+        tempRow.className = "row";
+        const targetEl = document.createElement("div");
+        targetEl.className = "temp";
+        const curTarget = Number(d.target_temp_c || 22);
+        targetEl.textContent = `${curTarget.toFixed(1)}°C`;
+        const roomEl = document.createElement("div");
+        roomEl.className = "sub";
+        roomEl.textContent = `Room: ${Number(d.room_temp_c || 0).toFixed(1)}°C`;
+        tempRow.append(targetEl, roomEl);
+
+        const stepRow = document.createElement("div");
+        stepRow.className = "row";
+        const minusBtn = document.createElement("button");
+        minusBtn.className = "btn";
+        minusBtn.textContent = "- 0.5°";
+        minusBtn.addEventListener("click", () => sendCmd(d.device_id, {target_temp_c: Math.max(10, curTarget - 0.5)}));
+        const plusBtn = document.createElement("button");
+        plusBtn.className = "btn";
+        plusBtn.textContent = "+ 0.5°";
+        plusBtn.addEventListener("click", () => sendCmd(d.device_id, {target_temp_c: Math.min(31, curTarget + 0.5)}));
+        stepRow.append(minusBtn, plusBtn);
+
+        const modesRow = document.createElement("div");
+        modesRow.className = "modes";
+        for (const m of modes) {
+          const b = document.createElement("button");
+          b.className = "btn" + (d.mode === m ? " active" : "");
+          b.textContent = m;
+          b.addEventListener("click", () => sendCmd(d.device_id, {mode: m}));
+          modesRow.appendChild(b);
+        }
+
+        card.append(topRow, tempRow, stepRow, modesRow);
+        root.appendChild(card);
+      }
     }
+
     refresh();
     setInterval(refresh, 2500);
   </script>
