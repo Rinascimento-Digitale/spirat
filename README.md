@@ -2,7 +2,7 @@
 
 **Open-hardware, plug-and-play Wi-Fi controller for air conditioners and heat pumps.**
 
-Spirat replaces expensive, cloud-locked OEM Wi-Fi dongles (starting with Mitsubishi Electric CN105, expanding to Daikin, Midea, Haier, Panasonic, and more via swappable adapter cables on a single universal PCB).
+Spirat replaces expensive, cloud-locked OEM Wi-Fi dongles across **multiple HVAC brands** using **one universal PCB**, swappable adapter cables, and runtime-selectable protocol drivers (`mitsubishi_cn105`, `daikin_s21`, `demo`, with Midea, Haier, Panasonic, and MHI on the roadmap — see [`docs/PROTOCOLS.md`](docs/PROTOCOLS.md)).
 
 Each Spirat board works in **three modes** out of the box:
 1. **Local / Home Assistant** — Zero cloud, zero MQTT broker required. Discovered automatically via mDNS (`_spirat._tcp.local.`).

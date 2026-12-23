@@ -1,4 +1,4 @@
-module github.com/spirat-open/spirat/cloud
+module github.com/Rinascimento-Digitale/spirat/cloud
 
 go 1.24
 

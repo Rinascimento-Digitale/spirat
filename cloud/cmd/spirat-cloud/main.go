@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/gorilla/websocket"
-	"github.com/spirat-open/spirat/cloud/internal/hub"
+	"github.com/Rinascimento-Digitale/spirat/cloud/internal/hub"
 )
 
 //go:embed web/*

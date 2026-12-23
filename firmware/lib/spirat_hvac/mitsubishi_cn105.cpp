@@ -6,77 +6,6 @@
 
 namespace spirat {
 
-const char* modeToString(HvacMode mode) {
-    switch (mode) {
-        case HvacMode::Off: return "off";
-        case HvacMode::Heat: return "heat";
-        case HvacMode::Dry: return "dry";
-        case HvacMode::Cool: return "cool";
-        case HvacMode::Fan: return "fan_only";
-        case HvacMode::Auto: return "auto";
-    }
-    return "off";
-}
-
-const char* fanToString(HvacFan fan) {
-    switch (fan) {
-        case HvacFan::Auto: return "auto";
-        case HvacFan::Quiet: return "quiet";
-        case HvacFan::Low: return "low";
-        case HvacFan::Medium: return "medium";
-        case HvacFan::High: return "high";
-        case HvacFan::Turbo: return "turbo";
-    }
-    return "auto";
-}
-
-const char* vaneToString(HvacVane vane) {
-    switch (vane) {
-        case HvacVane::Auto: return "auto";
-        case HvacVane::Pos1: return "1";
-        case HvacVane::Pos2: return "2";
-        case HvacVane::Pos3: return "3";
-        case HvacVane::Pos4: return "4";
-        case HvacVane::Pos5: return "5";
-        case HvacVane::Swing: return "swing";
-    }
-    return "auto";
-}
-
-bool parseMode(const char* str, HvacMode& out) {
-    if (!str) return false;
-    if (std::strcmp(str, "off") == 0) { out = HvacMode::Off; return true; }
-    if (std::strcmp(str, "heat") == 0) { out = HvacMode::Heat; return true; }
-    if (std::strcmp(str, "dry") == 0) { out = HvacMode::Dry; return true; }
-    if (std::strcmp(str, "cool") == 0) { out = HvacMode::Cool; return true; }
-    if (std::strcmp(str, "fan_only") == 0 || std::strcmp(str, "fan") == 0) { out = HvacMode::Fan; return true; }
-    if (std::strcmp(str, "auto") == 0 || std::strcmp(str, "heat_cool") == 0) { out = HvacMode::Auto; return true; }
-    return false;
-}
-
-bool parseFan(const char* str, HvacFan& out) {
-    if (!str) return false;
-    if (std::strcmp(str, "auto") == 0) { out = HvacFan::Auto; return true; }
-    if (std::strcmp(str, "quiet") == 0) { out = HvacFan::Quiet; return true; }
-    if (std::strcmp(str, "low") == 0) { out = HvacFan::Low; return true; }
-    if (std::strcmp(str, "medium") == 0) { out = HvacFan::Medium; return true; }
-    if (std::strcmp(str, "high") == 0) { out = HvacFan::High; return true; }
-    if (std::strcmp(str, "turbo") == 0) { out = HvacFan::Turbo; return true; }
-    return false;
-}
-
-bool parseVane(const char* str, HvacVane& out) {
-    if (!str) return false;
-    if (std::strcmp(str, "auto") == 0) { out = HvacVane::Auto; return true; }
-    if (std::strcmp(str, "1") == 0) { out = HvacVane::Pos1; return true; }
-    if (std::strcmp(str, "2") == 0) { out = HvacVane::Pos2; return true; }
-    if (std::strcmp(str, "3") == 0) { out = HvacVane::Pos3; return true; }
-    if (std::strcmp(str, "4") == 0) { out = HvacVane::Pos4; return true; }
-    if (std::strcmp(str, "5") == 0) { out = HvacVane::Pos5; return true; }
-    if (std::strcmp(str, "swing") == 0) { out = HvacVane::Swing; return true; }
-    return false;
-}
-
 MitsubishiCN105::MitsubishiCN105(WriteFn write_fn) : write_fn_(std::move(write_fn)) {}
 
 uint8_t MitsubishiCN105::computeChecksum(const uint8_t* data, size_t len) {
@@ -132,7 +61,7 @@ size_t MitsubishiCN105::buildSetPacket(
     out[4] = kMaxPayloadSize;
 
     uint8_t* p = out + kHeaderSize;
-    p[0] = 0x01;  // Set settings subcommand
+    p[0] = 0x01;
 
     uint8_t mask = 0x00;
     bool target_power = current.power;
@@ -175,7 +104,6 @@ size_t MitsubishiCN105::buildSetPacket(
     p[5] = static_cast<uint8_t>(31 - rounded_temp);
     p[6] = encodeFan(target_fan);
     p[7] = encodeVane(target_vane);
-    // Half-degree extension used by newer Mitsubishi indoor units
     p[14] = static_cast<uint8_t>(0x80 + static_cast<int>(std::lround(target_temp * 2.0f)));
 
     out[kLen - 1] = computeChecksum(out, kLen - 1);
@@ -186,9 +114,7 @@ bool MitsubishiCN105::applyCommand(const HvacCommand& cmd) {
     uint8_t pkt[kMaxPacketSize];
     size_t len = buildSetPacket(state_, cmd, pkt, sizeof(pkt));
     if (len == 0) return false;
-    if (write_fn_) {
-        write_fn_(pkt, len);
-    }
+    if (write_fn_) write_fn_(pkt, len);
     return true;
 }
 
@@ -208,6 +134,18 @@ void MitsubishiCN105::requestRoomTemp() {
     uint8_t pkt[kMaxPacketSize];
     size_t len = buildInfoRequestPacket(0x03, pkt, sizeof(pkt));
     if (write_fn_ && len > 0) write_fn_(pkt, len);
+}
+
+void MitsubishiCN105::poll(uint32_t step) {
+    if (!state_.connected) {
+        sendConnect();
+        return;
+    }
+    if ((step % 2) == 0) {
+        requestSettings();
+    } else {
+        requestRoomTemp();
+    }
 }
 
 bool MitsubishiCN105::feedByte(uint8_t byte) {

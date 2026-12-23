@@ -1,8 +1,18 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 
 namespace spirat {
+
+struct SerialConfig {
+    uint32_t baud = 2400;
+    uint8_t data_bits = 8;
+    char parity = 'E';  // 'N', 'E', 'O'
+    uint8_t stop_bits = 1;
+};
 
 enum class HvacMode : uint8_t {
     Off = 0,
@@ -59,14 +69,24 @@ struct HvacCommand {
     HvacVane vane = HvacVane::Auto;
 };
 
+using WriteFn = std::function<void(const uint8_t*, size_t)>;
+
 class HvacDriver {
 public:
     virtual ~HvacDriver() = default;
     virtual const char* driverName() const = 0;
+    virtual SerialConfig serialConfig() const = 0;
     virtual const HvacState& state() const = 0;
     virtual bool applyCommand(const HvacCommand& cmd) = 0;
+    virtual bool feedByte(uint8_t byte) = 0;
+    virtual void poll(uint32_t step) = 0;
 };
 
+// Multi-brand driver factory
+std::unique_ptr<HvacDriver> createDriver(const char* name, WriteFn write_fn = nullptr);
+const char* const* supportedDrivers(size_t& count);
+
+// String helpers
 const char* modeToString(HvacMode mode);
 const char* fanToString(HvacFan fan);
 const char* vaneToString(HvacVane vane);

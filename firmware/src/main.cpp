@@ -6,13 +6,14 @@
 #include <WebSocketsClient.h>
 #include <WiFi.h>
 
-#include "mitsubishi_cn105.h"
+#include <memory>
+
+#include "hvac_driver.h"
 
 namespace {
 
 constexpr int kUartRxPin = 4;
 constexpr int kUartTxPin = 5;
-constexpr uint32_t kCn105Baud = 2400;
 constexpr uint32_t kPollIntervalMs = 2000;
 
 Preferences prefs;
@@ -24,6 +25,7 @@ struct DeviceConfig {
     String wifi_pass;
     String device_id;
     String device_token;
+    String driver = "mitsubishi_cn105";
     String mode = "both";  // "local", "cloud", "both"
     String cloud_host = "cloud.spirat.local";
     uint16_t cloud_port = 8080;
@@ -31,20 +33,25 @@ struct DeviceConfig {
 };
 
 DeviceConfig cfg;
+std::unique_ptr<spirat::HvacDriver> driver;
 bool apMode = false;
 uint32_t lastPollMs = 0;
-uint8_t pollStep = 0;
+uint32_t pollStep = 0;
 
-spirat::MitsubishiCN105 driver([](const uint8_t* data, size_t len) {
-    Serial1.write(data, len);
-    Serial1.flush();
-});
+uint32_t toArduinoSerialMode(const spirat::SerialConfig& sc) {
+    if (sc.parity == 'E' && sc.stop_bits == 2) return SERIAL_8E2;
+    if (sc.parity == 'E') return SERIAL_8E1;
+    if (sc.parity == 'O' && sc.stop_bits == 2) return SERIAL_8O2;
+    if (sc.parity == 'O') return SERIAL_8O1;
+    if (sc.stop_bits == 2) return SERIAL_8N2;
+    return SERIAL_8N1;
+}
 
 String stateToJson() {
-    const auto& st = driver.state();
+    const auto& st = driver->state();
     JsonDocument doc;
     doc["device_id"] = cfg.device_id;
-    doc["driver"] = driver.driverName();
+    doc["driver"] = driver->driverName();
     doc["connected"] = st.connected;
     doc["power"] = st.power;
     doc["mode"] = spirat::modeToString(st.mode);
@@ -92,7 +99,7 @@ bool applyCommandJson(const String& body) {
             cmd.vane = v;
         }
     }
-    return driver.applyCommand(cmd);
+    return driver->applyCommand(cmd);
 }
 
 void pushCloudState() {
@@ -111,6 +118,7 @@ void loadConfig() {
     prefs.begin("spirat", false);
     cfg.wifi_ssid = prefs.getString("ssid", "");
     cfg.wifi_pass = prefs.getString("pass", "");
+    cfg.driver = prefs.getString("driver", "mitsubishi_cn105");
     cfg.mode = prefs.getString("mode", "both");
     cfg.cloud_host = prefs.getString("cloud_host", "cloud.spirat.local");
     cfg.cloud_port = prefs.getUShort("cloud_port", 8080);
@@ -127,9 +135,13 @@ void setupHttpEndpoints() {
     httpServer.on("/api/v1/info", HTTP_GET, []() {
         JsonDocument doc;
         doc["device_id"] = cfg.device_id;
-        doc["driver"] = driver.driverName();
+        doc["driver"] = driver->driverName();
         doc["mode"] = cfg.mode;
         doc["firmware"] = "0.1.0";
+        JsonArray arr = doc["supported_drivers"].to<JsonArray>();
+        size_t count = 0;
+        const char* const* list = spirat::supportedDrivers(count);
+        for (size_t i = 0; i < count; ++i) arr.add(list[i]);
         String out;
         serializeJson(doc, out);
         httpServer.send(200, "application/json", out);
@@ -144,6 +156,7 @@ void setupHttpEndpoints() {
             httpServer.send(400, "application/json", "{\"error\":\"invalid_command\"}");
             return;
         }
+        pushCloudState();
         httpServer.send(200, "application/json", "{\"ok\":true}");
     });
 
@@ -155,9 +168,11 @@ void setupHttpEndpoints() {
         }
         if (doc["ssid"].is<const char*>()) prefs.putString("ssid", doc["ssid"].as<const char*>());
         if (doc["pass"].is<const char*>()) prefs.putString("pass", doc["pass"].as<const char*>());
+        if (doc["driver"].is<const char*>()) prefs.putString("driver", doc["driver"].as<const char*>());
         if (doc["mode"].is<const char*>()) prefs.putString("mode", doc["mode"].as<const char*>());
         if (doc["cloud_host"].is<const char*>()) prefs.putString("cloud_host", doc["cloud_host"].as<const char*>());
         if (doc["cloud_port"].is<uint16_t>()) prefs.putUShort("cloud_port", doc["cloud_port"].as<uint16_t>());
+        if (doc["cloud_tls"].is<bool>()) prefs.putBool("cloud_tls", doc["cloud_tls"].as<bool>());
         if (doc["token"].is<const char*>()) prefs.putString("token", doc["token"].as<const char*>());
         httpServer.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
         delay(300);
@@ -180,7 +195,9 @@ void setupCloudClient() {
             pushCloudState();
         } else if (type == WStype_TEXT) {
             String msg(reinterpret_cast<char*>(payload), length);
-            applyCommandJson(msg);
+            if (applyCommandJson(msg)) {
+                pushCloudState();
+            }
         }
     });
     cloudWs.setReconnectInterval(5000);
@@ -190,9 +207,19 @@ void setupCloudClient() {
 
 void setup() {
     Serial.begin(115200);
-    Serial1.begin(kCn105Baud, SERIAL_8E1, kUartRxPin, kUartTxPin);
-
     loadConfig();
+
+    auto writer = [](const uint8_t* data, size_t len) {
+        Serial1.write(data, len);
+        Serial1.flush();
+    };
+    driver = spirat::createDriver(cfg.driver.c_str(), writer);
+    if (!driver) {
+        driver = spirat::createDriver("mitsubishi_cn105", writer);
+    }
+
+    auto sc = driver->serialConfig();
+    Serial1.begin(sc.baud, toArduinoSerialMode(sc), kUartRxPin, kUartTxPin);
 
     if (cfg.wifi_ssid.isEmpty()) {
         apMode = true;
@@ -208,7 +235,7 @@ void setup() {
         if (WiFi.status() == WL_CONNECTED) {
             if (MDNS.begin(cfg.device_id.c_str())) {
                 MDNS.addService("spirat", "tcp", 80);
-                MDNS.addServiceTxt("spirat", "tcp", "driver", driver.driverName());
+                MDNS.addServiceTxt("spirat", "tcp", "driver", driver->driverName());
             }
             setupCloudClient();
         } else {
@@ -219,7 +246,7 @@ void setup() {
     }
 
     setupHttpEndpoints();
-    driver.sendConnect();
+    driver->poll(0);
 }
 
 void loop() {
@@ -230,7 +257,7 @@ void loop() {
 
     while (Serial1.available() > 0) {
         uint8_t b = static_cast<uint8_t>(Serial1.read());
-        if (driver.feedByte(b)) {
+        if (driver->feedByte(b)) {
             pushCloudState();
         }
     }
@@ -238,14 +265,6 @@ void loop() {
     uint32_t now = millis();
     if (now - lastPollMs >= kPollIntervalMs) {
         lastPollMs = now;
-        if (!driver.state().connected) {
-            driver.sendConnect();
-        } else {
-            if ((pollStep++ % 2) == 0) {
-                driver.requestSettings();
-            } else {
-                driver.requestRoomTemp();
-            }
-        }
+        driver->poll(++pollStep);
     }
 }
