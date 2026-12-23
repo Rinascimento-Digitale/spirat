@@ -2,6 +2,7 @@
 #include "hvac_driver.h"
 #include "mitsubishi_cn105.h"
 #include "daikin_s21.h"
+#include "midea_uart.h"
 
 using namespace spirat;
 
@@ -81,10 +82,49 @@ void test_daikin_s21_parse_and_encode() {
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 24.5f, drv.state().room_temp_c);
 }
 
+void test_midea_uart_parse_and_encode() {
+    MideaUart drv;
+
+    // Build a valid 0xC0 status response (24 bytes): ON, COOL (2), 23.5C (7 + 0x10), FAN HIGH (80), SWING (0x3C), room 26.0C (50 + 52 = 102)
+    uint8_t frame[24]{};
+    frame[0] = MideaUart::kSyncByte;
+    frame[1] = 23;
+    frame[2] = MideaUart::kApplianceAC;
+    frame[10 + 0] = 0xC0;
+    frame[10 + 1] = 0x01;
+    frame[10 + 2] = static_cast<uint8_t>((2 << 5) | 0x10 | 7);  // COOL, 23.5C
+    frame[10 + 3] = 80;                                         // HIGH
+    frame[10 + 7] = 0x3C;                                       // SWING
+    frame[10 + 11] = 102;                                       // 26.0C
+    frame[23] = MideaUart::computeChecksum(frame, 23);
+
+    bool parsed = false;
+    for (uint8_t b : frame) parsed = drv.feedByte(b);
+    TEST_ASSERT_TRUE(parsed);
+    TEST_ASSERT_TRUE(drv.state().connected);
+    TEST_ASSERT_TRUE(drv.state().power);
+    TEST_ASSERT_EQUAL(HvacMode::Cool, drv.state().mode);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 23.5f, drv.state().target_temp_c);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 26.0f, drv.state().room_temp_c);
+    TEST_ASSERT_EQUAL(HvacFan::High, drv.state().fan);
+    TEST_ASSERT_EQUAL(HvacVane::Swing, drv.state().vane);
+
+    // Encode set frame and verify checksum
+    HvacCommand cmd;
+    cmd.has_mode = true;
+    cmd.mode = HvacMode::Heat;
+    cmd.has_target_temp = true;
+    cmd.target_temp_c = 21.0f;
+    uint8_t out[40]{};
+    size_t len = MideaUart::buildSetFrame(drv.state(), cmd, out, sizeof(out));
+    TEST_ASSERT_EQUAL_UINT32(36, len);
+    TEST_ASSERT_EQUAL_HEX8(MideaUart::computeChecksum(out, 35), out[35]);
+}
+
 void test_driver_registry_and_demo_driver() {
     size_t count = 0;
     const char* const* list = supportedDrivers(count);
-    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(3, count);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(4, count);
     TEST_ASSERT_NOT_NULL(list);
 
     auto m = createDriver("mitsubishi_cn105");
@@ -94,6 +134,10 @@ void test_driver_registry_and_demo_driver() {
     auto d = createDriver("daikin_s21");
     TEST_ASSERT_NOT_NULL(d.get());
     TEST_ASSERT_EQUAL_UINT8(2, d->serialConfig().stop_bits);
+
+    auto mid = createDriver("midea_uart");
+    TEST_ASSERT_NOT_NULL(mid.get());
+    TEST_ASSERT_EQUAL_UINT32(9600, mid->serialConfig().baud);
 
     auto demo = createDriver("demo");
     TEST_ASSERT_NOT_NULL(demo.get());
@@ -114,6 +158,7 @@ int main() {
     RUN_TEST(test_cn105_connect_packet);
     RUN_TEST(test_cn105_parse_settings_and_room_temp);
     RUN_TEST(test_daikin_s21_parse_and_encode);
+    RUN_TEST(test_midea_uart_parse_and_encode);
     RUN_TEST(test_driver_registry_and_demo_driver);
     return UNITY_END();
 }

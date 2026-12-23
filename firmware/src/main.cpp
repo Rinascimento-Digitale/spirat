@@ -131,7 +131,55 @@ void loadConfig() {
     cfg.device_token = prefs.getString("token", "dev-token");
 }
 
+constexpr const char* kSetupPageHtml = R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spirat Setup</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0f1419;color:#e8eef4;max-width:440px;margin:24px auto;padding:0 16px}
+h1{letter-spacing:.06em;margin-bottom:4px} .sub{color:#8fa1b3;font-size:.85rem;margin-bottom:20px}
+label{display:block;font-size:.85rem;color:#9fb2c5;margin:12px 0 4px}
+input,select,button{width:100%;padding:11px;border-radius:10px;border:1px solid #2b3847;background:#19212a;color:#fff;font-size:1rem;box-sizing:border-box}
+button{margin-top:20px;background:#4db6ac;color:#08201e;border:0;font-weight:700;cursor:pointer}
+#msg{margin-top:12px;font-size:.9rem;color:#4db6ac}
+</style></head><body>
+<h1>SPIRAT</h1><div class="sub">Plug &amp; Play Climate Controller</div>
+<form id="f">
+<label>Wi-Fi SSID</label><input name="ssid" required placeholder="HomeWiFi">
+<label>Wi-Fi Password</label><input name="pass" type="password">
+<label>HVAC Brand / Driver</label>
+<select name="driver">
+  <option value="mitsubishi_cn105">Mitsubishi Electric (CN105)</option>
+  <option value="daikin_s21">Daikin (S21)</option>
+  <option value="midea_uart">Midea / Olimpia / Comfee / Bosch / Baxi</option>
+  <option value="demo">Demo / Bench Simulator</option>
+</select>
+<label>Operating Mode</label>
+<select name="mode">
+  <option value="both">Home Assistant (Local) + Spirat Cloud</option>
+  <option value="local">Home Assistant Only (100% Local)</option>
+  <option value="cloud">Spirat Cloud Only (No Local Server)</option>
+</select>
+<label>Cloud Host (optional)</label><input name="cloud_host" value="cloud.spirat.local">
+<label>Cloud Port</label><input name="cloud_port" type="number" value="8080">
+<label>Device Token</label><input name="token" value="dev-token">
+<button type="submit">Save &amp; Reboot</button>
+</form><div id="msg"></div>
+<script>
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const body = Object.fromEntries(fd.entries());
+  body.cloud_port = Number(body.cloud_port || 8080);
+  const r = await fetch('/api/v1/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  document.getElementById('msg').textContent = r.ok ? 'Saved! Rebooting...' : 'Error saving config';
+};
+</script></body></html>)HTML";
+
 void setupHttpEndpoints() {
+    httpServer.on("/", HTTP_GET, []() {
+        httpServer.send(200, "text/html", kSetupPageHtml);
+    });
+
     httpServer.on("/api/v1/info", HTTP_GET, []() {
         JsonDocument doc;
         doc["device_id"] = cfg.device_id;

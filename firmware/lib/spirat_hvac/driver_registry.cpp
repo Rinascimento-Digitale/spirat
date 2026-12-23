@@ -1,6 +1,7 @@
 #include "hvac_driver.h"
 #include "mitsubishi_cn105.h"
 #include "daikin_s21.h"
+#include "midea_uart.h"
 
 #include <algorithm>
 #include <cstring>
@@ -57,6 +58,7 @@ private:
 constexpr const char* kDrivers[] = {
     "mitsubishi_cn105",
     "daikin_s21",
+    "midea_uart",
     "demo",
 };
 
@@ -68,6 +70,9 @@ std::unique_ptr<HvacDriver> createDriver(const char* name, WriteFn write_fn) {
     }
     if (std::strcmp(name, "daikin_s21") == 0) {
         return std::make_unique<DaikinS21>(std::move(write_fn));
+    }
+    if (std::strcmp(name, "midea_uart") == 0) {
+        return std::make_unique<MideaUart>(std::move(write_fn));
     }
     if (std::strcmp(name, "demo") == 0) {
         return std::make_unique<DemoDriver>();
