@@ -1,0 +1,10 @@
+services:
+  spirat-cloud:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      SPIRAT_ADDR: ":8080"
+      # Set comma-separated id:token pairs in production, e.g.:
+      # SPIRAT_DEVICE_TOKENS: "spirat-a1b2:super-secret-token"

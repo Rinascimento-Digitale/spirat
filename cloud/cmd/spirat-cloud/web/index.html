@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Spirat Cloud</title>
+  <style>
+    :root { --bg:#0f1419; --card:#19212a; --ink:#e8eef4; --muted:#8fa1b3; --acc:#4db6ac; --off:#334150; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--ink); padding:20px; max-width:680px; margin-inline:auto; }
+    header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:20px; }
+    h1 { margin:0; font-size:1.5rem; letter-spacing:0.04em; }
+    .sub { color:var(--muted); font-size:0.85rem; }
+    .card { background:var(--card); border-radius:16px; padding:18px; margin-bottom:16px; }
+    .row { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+    .badge { font-size:0.75rem; padding:3px 9px; border-radius:999px; background:var(--off); }
+    .badge.on { background:rgba(77,182,172,.2); color:var(--acc); }
+    .temp { font-size:2.4rem; font-weight:700; margin:12px 0; }
+    .btn { background:var(--off); color:var(--ink); border:0; border-radius:10px; padding:10px 14px; font-weight:600; cursor:pointer; }
+    .btn.active { background:var(--acc); color:#08201e; }
+    .modes { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+    .empty { color:var(--muted); text-align:center; padding:40px 16px; background:var(--card); border-radius:16px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SPIRAT</h1>
+    <span class="sub">Open Climate Cloud</span>
+  </header>
+  <main id="app"><div class="empty">Waiting for Spirat devices...</div></main>
+  <script>
+    const modes = ["off", "cool", "heat", "dry", "fan_only", "auto"];
+    async function sendCmd(id, body) {
+      await fetch(`/api/v1/devices/${encodeURIComponent(id)}/command`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body)
+      });
+      setTimeout(refresh, 300);
+    }
+    async function refresh() {
+      const res = await fetch("/api/v1/devices");
+      const list = await res.json();
+      const root = document.getElementById("app");
+      if (!list.length) {
+        root.innerHTML = `<div class="empty">No Spirat boards connected yet.<br/><br/>Point your board to <code>/ws/device?id=...</code></div>`;
+        return;
+      }
+      root.innerHTML = list.map(d => `
+        <section class="card">
+          <div class="row">
+            <strong>${d.device_id}</strong>
+            <span class="badge ${d.online ? "on" : ""}">${d.online ? "online" : "offline"} · ${d.driver || "hvac"}</span>
+          </div>
+          <div class="row">
+            <div class="temp">${Number(d.target_temp_c || 22).toFixed(1)}°C</div>
+            <div class="sub">Room: ${Number(d.room_temp_c || 0).toFixed(1)}°C</div>
+          </div>
+          <div class="row">
+            <button class="btn" onclick='sendCmd(${JSON.stringify(d.device_id)}, {target_temp_c:${Math.max(16, (d.target_temp_c || 22) - 0.5)}})'>- 0.5°</button>
+            <button class="btn" onclick='sendCmd(${JSON.stringify(d.device_id)}, {target_temp_c:${Math.min(31, (d.target_temp_c || 22) + 0.5)}})'>+ 0.5°</button>
+          </div>
+          <div class="modes">
+            ${modes.map(m => `<button class="btn ${d.mode === m ? "active" : ""}" onclick='sendCmd(${JSON.stringify(d.device_id)}, {mode:${JSON.stringify(m)}})'>${m}</button>`).join("")}
+          </div>
+        </section>
+      `).join("");
+    }
+    refresh();
+    setInterval(refresh, 2500);
+  </script>
+</body>
+</html>

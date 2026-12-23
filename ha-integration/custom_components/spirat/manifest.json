@@ -1,0 +1,14 @@
+{
+  "domain": "spirat",
+  "name": "Spirat Climate",
+  "version": "0.1.0",
+  "config_flow": true,
+  "documentation": "https://github.com/spirat-open/spirat",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "zeroconf": [
+    {
+      "type": "_spirat._tcp.local."
+    }
+  ]
+}

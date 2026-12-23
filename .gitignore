@@ -1,0 +1,24 @@
+# Build artifacts
+.pio/
+firmware/.pio/
+cloud/spirat-cloud
+cloud/data/
+*.bin
+*.elf
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# OS & Editors
+.DS_Store
+*.swp
+.vscode/
+.idea/
+
+# KiCad backups
+hardware/**/*.bak
+hardware/**/*-backups/
+hardware/**/*.lck
